@@ -22,7 +22,18 @@ internal sealed class MainForm : Form
     private static readonly Color NoticeBack = Color.FromArgb(225, 245, 238);
     private static readonly Color NoticeInk = Color.FromArgb(15, 110, 86);
 
+    /// <summary>The warning band's ground. Its ink is PauseAmber: red belongs to the recording.</summary>
+    private static readonly Color WarnBack = Color.FromArgb(252, 240, 219);
+
     private const int FieldWidth = 214;
+
+    /// <summary>
+    /// Five minutes without a sound usually means the meeting ended, nobody ever joined,
+    /// or the wrong device is selected. The recording is never dropped silently: the window
+    /// comes forward with a minute's notice, and one click keeps it running for good.
+    /// </summary>
+    private static readonly TimeSpan SilenceBeforeWarning = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan SilenceGrace = TimeSpan.FromSeconds(60);
 
     private readonly Settings _settings = Settings.Load();
     private readonly RecordingSession _session = new();
@@ -38,6 +49,9 @@ internal sealed class MainForm : Form
     private readonly LevelMeter _systemMeter = new();
     private readonly LevelMeter _micMeter = new();
     private readonly Panel _notice = new();
+    private readonly TableLayoutPanel _silenceBand = new();
+    private readonly Label _silenceText = new();
+    private readonly Button _silenceKeep = new();
     private readonly TableLayoutPanel _buttons = new();
     private readonly Button _primary = new();
     private readonly Button _secondary = new();
@@ -74,6 +88,15 @@ internal sealed class MainForm : Form
     private Windows.Graphics.Capture.GraphicsCaptureItem? _videoSource;
     private bool _videoMode;
     private bool _noPictureWarned;
+
+    /// <summary>When the countdown runs out; null while no warning is showing.</summary>
+    private DateTime? _silenceDeadline;
+
+    /// <summary>Set by "Keep recording" and never cleared until the next recording starts.</summary>
+    private bool _silenceWatchOff;
+
+    /// <summary>Whether the countdown, not the settings, is what is holding the window on top.</summary>
+    private bool _borrowedTopMost;
 
     private Font? _statusPlain;
     private Font? _statusStrong;
@@ -148,6 +171,7 @@ internal sealed class MainForm : Form
         _root.Controls.Add(BuildHeader());
         _root.Controls.Add(BuildMeters());
         _root.Controls.Add(BuildNotice());
+        _root.Controls.Add(BuildSilenceBand());
         _root.Controls.Add(BuildMode());
         _root.Controls.Add(BuildSource());
         _root.Controls.Add(BuildButtons());
@@ -254,6 +278,66 @@ internal sealed class MainForm : Form
         line.Controls.Add(link);
         _notice.Controls.Add(line);
         return _notice;
+    }
+
+    /// <summary>
+    /// The silence warning, built like the stored-recording notice and standing in the same
+    /// place, because it is the same kind of thing: what the window has to say about itself.
+    /// The way out sits inside the band, under the sentence that explains it.
+    /// </summary>
+    private Control BuildSilenceBand()
+    {
+        // Everything in here measures itself, and nothing is given a width in pixels. At
+        // 150% display scaling the font grows and a stated width does not, which is how a
+        // button ends up breaking "Keep recording" across two lines inside its own frame.
+        // Each line gets a row of its own so that nothing has to wrap: a wrapping label
+        // reports its height only after it knows its width, which is one layout pass too
+        // late for the band around it.
+        _silenceBand.ColumnCount = 1;
+        _silenceBand.RowCount = 3;
+        _silenceBand.BackColor = WarnBack;
+        _silenceBand.AutoSize = true;
+        _silenceBand.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        _silenceBand.Dock = DockStyle.Fill;
+        _silenceBand.Padding = new Padding(10, 7, 10, 7);
+        _silenceBand.Margin = new Padding(0, 0, 0, 12);
+        _silenceBand.Visible = false;
+        _silenceBand.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int row = 0; row < 3; row++) _silenceBand.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        // What was found, then what follows from it, then the way out of it.
+        var headline = new Label
+        {
+            Text = "No audio detected",
+            ForeColor = PauseAmber,
+            Font = _statusStrong,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 0, 0, 3)
+        };
+
+        _silenceText.Text = "Ending recording in 1:00";
+        _silenceText.ForeColor = PauseAmber;
+        _silenceText.AutoSize = true;
+        _silenceText.Anchor = AnchorStyles.Left;
+        _silenceText.Margin = new Padding(0, 0, 0, 7);
+
+        _silenceKeep.Text = "Keep recording";
+        _silenceKeep.AutoSize = true;
+        _silenceKeep.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        _silenceKeep.Margin = Padding.Empty;
+        _silenceKeep.Anchor = AnchorStyles.Right;
+        StyleAsPlainButton(_silenceKeep);
+        _silenceKeep.Click += (_, _) =>
+        {
+            _silenceWatchOff = true;
+            EndSilenceCountdown();
+        };
+
+        _silenceBand.Controls.Add(headline, 0, 0);
+        _silenceBand.Controls.Add(_silenceText, 0, 1);
+        _silenceBand.Controls.Add(_silenceKeep, 0, 2);
+        return _silenceBand;
     }
 
     /// <summary>
@@ -740,6 +824,15 @@ internal sealed class MainForm : Form
         ApplyMode();
     }
 
+    /// <summary>Shows the silence warning over a running recording, for the screenshots.</summary>
+    internal void PreviewSilenceWarning()
+    {
+        PreviewRecording(1.0);
+        _silenceText.Text = "Ending recording in 0:47";
+        _silenceBand.Visible = true;
+        PerformLayout();
+    }
+
     internal void PreviewSettings() { _settingsOpen = true; _notice.Visible = false; _settingsPanel.Visible = true; ApplySettingsLayout(); }
 
     internal void PreviewNotice() { _settingsOpen = false; _settingsPanel.Visible = false; ApplySettingsLayout(); _notice.Visible = true; }
@@ -868,13 +961,18 @@ internal sealed class MainForm : Form
         _lastFolder = _folder.Text;
         _notice.Visible = false;
         _noPictureWarned = false;
+        _silenceWatchOff = false;
         if (_settingsOpen) ToggleSettings();
         RefreshState();
     }
 
-    private void StopRecording(bool automatic)
+    /// <summary><paramref name="reason"/> is given when the recording ended by itself for a
+    /// reason the user should hear about, and goes into the notification ahead of the length.</summary>
+    private void StopRecording(bool automatic, string? reason = null)
     {
         if (_session.State == SessionState.Idle) return;
+
+        EndSilenceCountdown();
 
         SessionResult result;
         try { result = _session.Stop(); }
@@ -896,6 +994,8 @@ internal sealed class MainForm : Form
         RefreshState();
 
         if (result.Problem != null) Notify("Recording finished", result.Problem);
+        else if (reason != null)
+            Notify("Recording ended", $"{reason} {RecordingSession.DescribeLength(result.Duration)} were saved.");
         else if (automatic || !Visible) Notify("Recording finished", Path.GetFileName(result.FilePath));
     }
 
@@ -920,6 +1020,8 @@ internal sealed class MainForm : Form
 
             int limit = _settings.AutoStopMinutes;
             if (limit > 0 && elapsed.TotalMinutes >= limit) { StopRecording(true); return; }
+
+            if (UpdateSilenceWatch()) return;
 
             // A minimised window produces no picture at all. Better to hear about it in the
             // first seconds than to find a black film after the meeting.
@@ -948,6 +1050,63 @@ internal sealed class MainForm : Form
 
         _systemMeter.Value = _session.SystemPeak;
         _micMeter.Value = _session.MicrophonePeak;
+    }
+
+    /// <summary>
+    /// Watches for a recording that has gone quiet, and counts it out loud before ending it.
+    /// Anything that disproves the silence — a sound, a pause, the user's own click — takes
+    /// the warning back down. Returns true when the recording was ended here.
+    /// </summary>
+    private bool UpdateSilenceWatch()
+    {
+        if (_silenceWatchOff) return false;
+
+        bool silent = _session.State == SessionState.Recording
+                      && _session.SilenceDuration >= SilenceBeforeWarning;
+
+        if (!silent)
+        {
+            if (_silenceDeadline != null) EndSilenceCountdown();
+            return false;
+        }
+
+        if (_silenceDeadline == null) BeginSilenceCountdown();
+
+        var left = _silenceDeadline!.Value - DateTime.UtcNow;
+        if (left <= TimeSpan.Zero)
+        {
+            EndSilenceCountdown();
+            StopRecording(true, "No audio for 5 minutes.");
+            return true;
+        }
+
+        int seconds = (int)Math.Ceiling(left.TotalSeconds);
+        _silenceText.Text = $"Ending recording in {seconds / 60}:{seconds % 60:00}";
+        return false;
+    }
+
+    private void BeginSilenceCountdown()
+    {
+        _silenceDeadline = DateTime.UtcNow + SilenceGrace;
+        _notice.Visible = false;
+        if (_settingsOpen) ToggleSettings();
+        _silenceBand.Visible = true;
+
+        // A minute is only a warning if it is seen. The window may be away in the
+        // notification area, or behind a meeting running full screen.
+        ShowWindow();
+        if (!TopMost) { TopMost = true; _borrowedTopMost = true; }
+        Notify("No audio detected", "Nothing has been heard for five minutes. " +
+                                    "The recording ends in a minute unless you keep it running.");
+    }
+
+    private void EndSilenceCountdown()
+    {
+        _silenceDeadline = null;
+        _silenceBand.Visible = false;
+        if (!_borrowedTopMost) return;
+        TopMost = _settings.AlwaysOnTop;
+        _borrowedTopMost = false;
     }
 
     private static string Truncate(string text) => text.Length <= 63 ? text : text[..63];
@@ -1074,11 +1233,16 @@ internal sealed class MainForm : Form
         Location = new Point(Math.Max(area.Left, x), Math.Max(area.Top, y));
     }
 
-    /// <summary>Parks the window off-screen so the screenshot mode can draw it unseen.</summary>
-    internal void PlaceOffScreen()
+    /// <summary>
+    /// Parks the window on screen and keeps it there and on top, so the diagnostic can
+    /// photograph what Windows actually draws. Redrawing the window into a bitmap by hand
+    /// is not the same picture: themed buttons come out misplaced inside their own frames.
+    /// </summary>
+    internal void PlaceForCapture()
     {
         _placeAutomatically = false;
-        Location = new Point(-4000, -4000);
+        Location = new Point(60, 60);
+        TopMost = true;
     }
 
     /// <summary>A second launch broadcasts a message rather than opening another recorder.</summary>

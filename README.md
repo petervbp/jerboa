@@ -64,6 +64,14 @@ the meeting window. It is configurable, which you may want: browsers use that co
 **Pause** cuts the break out of the recording rather than filling it with silence. The
 file contains what was said, not how long you sat there.
 
+**Five minutes of silence and Jerboa asks.** If nothing at all is heard — the meeting
+ended, nobody ever joined, the wrong playback device is selected — the window comes
+forward with a warning and counts out a minute. **Keep recording** settles it for good:
+that recording then runs as long as you let it, however quiet it stays. If nobody is there
+to answer, the recording ends and is saved exactly as pressing **Stop** would have saved
+it, and the notification area says why. Sound returning within the minute calls the whole
+thing off by itself.
+
 **Closing the window does not stop anything.** It tucks Jerboa away into the notification area next to the clock, where the icon shows what is going on: the jerboa when idle, a slowly pulsing red dot while recording, orange pause bars when a recording is paused. Click it to get the window back, right-click it for the same controls without opening anything. Quitting for real is the **Exit** entry in that menu.
 
 ## Recording the picture too

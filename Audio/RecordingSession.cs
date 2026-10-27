@@ -20,6 +20,13 @@ public sealed class RecordingSession : IDisposable
     public const int SampleRate = 48000;
     private const string ChannelNote = "Left: microphone / Right: system audio";
 
+    /// <summary>
+    /// Below this, a sample counts as nothing heard. It sits above the hiss of an open
+    /// microphone in a quiet room and below any real voice, however distant — about
+    /// -40 dBFS, which in the level meter is a bar too short to see.
+    /// </summary>
+    private const float AudibleThreshold = 0.01f;
+
     private readonly object _gate = new();
 
     private CaptureSource? _microphone;
@@ -31,6 +38,7 @@ public sealed class RecordingSession : IDisposable
     private volatile bool _running;
     private volatile bool _paused;
     private long _framesWritten;
+    private long _silentFrames;
     private string _partPath = "";
     private string _videoPartPath = "";
     private string _baseName = "";
@@ -43,6 +51,14 @@ public sealed class RecordingSession : IDisposable
 
     public SessionState State { get; private set; } = SessionState.Idle;
     public TimeSpan Duration => TimeSpan.FromSeconds((double)Interlocked.Read(ref _framesWritten) / SampleRate);
+
+    /// <summary>
+    /// How long the recording has been silent, counting back from the last sound heard.
+    /// It is measured on what actually reaches the file: a single audible sample on either
+    /// channel sets it back to zero, so a device that was never opened cannot cause it.
+    /// Paused time is not counted at all — a pause is not silence, it is intent.
+    /// </summary>
+    public TimeSpan SilenceDuration => TimeSpan.FromSeconds((double)Interlocked.Read(ref _silentFrames) / SampleRate);
 
     public float MicrophonePeak => _paused ? 0f : _microphone?.Peak ?? 0f;
     public float SystemPeak => _paused ? 0f : _system?.Peak ?? 0f;
@@ -64,6 +80,7 @@ public sealed class RecordingSession : IDisposable
         _partPath = Path.Combine(folder, _baseName + " Recording.part.mp3");
         _videoPartPath = Path.Combine(folder, _baseName + " Recording.part.mp4");
         _framesWritten = 0;
+        _silentFrames = 0;
         _paused = false;
 
         OpenSystem(renderDevice);
@@ -172,6 +189,7 @@ public sealed class RecordingSession : IDisposable
     {
         if (State != SessionState.Paused) return;
         _paused = false;
+        Interlocked.Exchange(ref _silentFrames, 0);
         _video?.Resume();
         State = SessionState.Recording;
     }
@@ -338,10 +356,14 @@ public sealed class RecordingSession : IDisposable
             Fill(_microphone, _left, frames);
             Fill(_system, _right, frames);
 
+            bool heard = false;
+
             for (int i = 0; i < frames; i++)
             {
                 short left = ToPcm16(_left[i]);
                 short right = ToPcm16(_right[i]);
+                if (!heard && (Math.Abs(_left[i]) >= AudibleThreshold || Math.Abs(_right[i]) >= AudibleThreshold))
+                    heard = true;
                 int o = i * 4;
                 _pcm[o] = (byte)left;
                 _pcm[o + 1] = (byte)(left >> 8);
@@ -357,6 +379,9 @@ public sealed class RecordingSession : IDisposable
             }
 
             Interlocked.Add(ref _framesWritten, frames);
+
+            if (heard) Interlocked.Exchange(ref _silentFrames, 0);
+            else Interlocked.Add(ref _silentFrames, frames);
         }
     }
 

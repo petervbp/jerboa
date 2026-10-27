@@ -145,7 +145,7 @@ internal static class Program
     private static int Screenshot(string prefix, string? videoTitle = null)
     {
         var form = new MainForm();
-        form.PlaceOffScreen();
+        form.PlaceForCapture();
         form.Show();
 
         Capture(form, prefix + "-idle.png");
@@ -168,6 +168,8 @@ internal static class Program
         Capture(form, prefix + "-recording-dim.png");
         form.PreviewRecording(1.0);
         Capture(form, prefix + "-recording-full.png");
+        form.PreviewSilenceWarning();
+        Capture(form, prefix + "-silence.png");
 
         form.ForceClose();
         return 0;
@@ -175,9 +177,17 @@ internal static class Program
 
     private static void Capture(Form form, string path)
     {
+        // Twice: the first round settles the layout, the second lets the window repaint
+        // at its new size. One round captures a state that was already on its way out.
         Application.DoEvents();
+        form.Refresh();
+        Application.DoEvents();
+        Thread.Sleep(120);
+        Application.DoEvents();
+
         using var bitmap = new Bitmap(form.Width, form.Height);
-        form.DrawToBitmap(bitmap, new Rectangle(0, 0, form.Width, form.Height));
+        using (var canvas = Graphics.FromImage(bitmap))
+            canvas.CopyFromScreen(form.Location, Point.Empty, bitmap.Size);
         bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
     }
 
@@ -226,7 +236,8 @@ internal static class Program
             if (i == pauseFrom) { session.Pause(); Console.WriteLine("  -- paused --"); }
             if (i == pauseTo) { session.Resume(); Console.WriteLine("  -- resumed --"); }
             Thread.Sleep(1000);
-            Console.WriteLine($"  {session.Duration:mm\\:ss}  mic {session.MicrophonePeak:F3}  system {session.SystemPeak:F3}");
+            Console.WriteLine($"  {session.Duration:mm\\:ss}  mic {session.MicrophonePeak:F3}  system {session.SystemPeak:F3}  " +
+                              $"silent for {session.SilenceDuration.TotalSeconds:F1} s");
         }
 
         var result = session.Stop();
