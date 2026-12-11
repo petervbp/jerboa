@@ -28,6 +28,13 @@ internal static class Program
                 args.Length > 2 ? args[2] : null);
         }
 
+        if (args.Length > 0 && args[0] == "--devices")
+        {
+            AttachConsole(-1);
+            return DeviceTest(args.Length > 1 && int.TryParse(args[1], out var d) ? d : 10,
+                              args.Length > 2 ? args[2] : null);
+        }
+
         if (args.Length > 1 && args[0] == "--screenshot")
         {
             ApplicationConfiguration.Initialize();
@@ -141,6 +148,71 @@ internal static class Program
         return bytes > 1024 ? 0 : 1;
     }
 
+    /// <summary>
+    /// Lists every active endpoint and watches its level, which is what the device picker
+    /// shows in bars. It answers the one question the picker rests on: does Windows report
+    /// a usable level for a device Jerboa has not opened itself — including the one some
+    /// other program is holding?
+    /// </summary>
+    private static int DeviceTest(int seconds, string? reportPath)
+    {
+        using var meters = new DeviceMeters();
+        var report = new System.Text.StringBuilder();
+
+        // A window application has no console of its own, and the one it borrows is gone by
+        // the time a shell could read it. Everything is collected and written out at the end.
+        void Line(string text = "") => report.AppendLine(text);
+
+        var defaultPlayback = Devices.Resolve(null, DataFlow.Render);
+        var defaultMicrophone = Devices.Resolve(null, DataFlow.Capture);
+        Line($"default playback   : {defaultPlayback?.FriendlyName ?? "none"}");
+        Line($"default microphone : {defaultMicrophone?.FriendlyName ?? "none"}");
+        Line();
+
+        int width = meters.Playback.Concat(meters.Microphones)
+            .Select(m => m.Name.Length).DefaultIfEmpty(20).Max();
+        width = Math.Min(width, 52);
+
+        // Peak is a momentary value, so a single reading mostly catches the gaps between
+        // sounds. What matters for the picker is whether anything came through at all.
+        var loudest = new Dictionary<DeviceMeter, float>();
+        foreach (var meter in meters.Playback.Concat(meters.Microphones)) loudest[meter] = 0f;
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (clock.Elapsed.TotalSeconds < seconds)
+        {
+            foreach (var meter in loudest.Keys.ToList())
+                loudest[meter] = Math.Max(loudest[meter], meter.Peak);
+            Thread.Sleep(50);
+        }
+
+        void Report(string heading, IReadOnlyList<DeviceMeter> group)
+        {
+            Line($"{heading}{new string(' ', Math.Max(1, width - heading.Length))}  now    peak");
+            foreach (var meter in group)
+            {
+                string name = meter.Name.Length <= width ? meter.Name : meter.Name[..(width - 1)] + "…";
+                Line($"  {name.PadRight(width)}{meter.Peak,6:F3}  {loudest[meter],6:F3}" +
+                     (loudest[meter] > 0.004f ? "  <-- sound here" : ""));
+            }
+            Line();
+        }
+
+        Report("Playback", meters.Playback);
+        Report("Microphones", meters.Microphones);
+
+        Line($"watched for {seconds} s. A device at 0.000 is one nothing is using right now;");
+        Line("that is not the same as a device that does not work.");
+
+        Console.Write(report.ToString());
+        if (reportPath != null)
+        {
+            try { File.WriteAllText(reportPath, report.ToString()); }
+            catch (Exception ex) { Console.WriteLine("could not write the report: " + ex.Message); }
+        }
+        return 0;
+    }
+
     /// <summary>Renders each layout state to a PNG, so the window can be checked without opening it.</summary>
     private static int Screenshot(string prefix, string? videoTitle = null)
     {
@@ -170,6 +242,20 @@ internal static class Program
         Capture(form, prefix + "-recording-full.png");
         form.PreviewSilenceWarning();
         Capture(form, prefix + "-silence.png");
+
+        // The picker is a window of its own, so it is photographed on its own.
+        using (var meters = new DeviceMeters())
+        using (var picker = new Ui.DevicePicker(meters, null, null,
+                   "Nothing is being recorded",
+                   "The microphone is delivering silence, and sound is playing on Kopfhörer (SPACE MAX)."))
+        {
+            picker.StartPosition = FormStartPosition.Manual;
+            picker.Location = new Point(60, 60);
+            picker.TopMost = true;
+            picker.Show();
+            Capture(picker, prefix + "-devices.png");
+            picker.Close();
+        }
 
         form.ForceClose();
         return 0;
@@ -237,7 +323,9 @@ internal static class Program
             if (i == pauseTo) { session.Resume(); Console.WriteLine("  -- resumed --"); }
             Thread.Sleep(1000);
             Console.WriteLine($"  {session.Duration:mm\\:ss}  mic {session.MicrophonePeak:F3}  system {session.SystemPeak:F3}  " +
-                              $"silent for {session.SilenceDuration.TotalSeconds:F1} s");
+                              $"silent for {session.SilenceDuration.TotalSeconds:F1} s  " +
+                              $"empty: mic {session.MicrophoneDeadFor.TotalSeconds:F1} s / " +
+                              $"system {session.SystemDeadFor.TotalSeconds:F1} s");
         }
 
         var result = session.Stop();

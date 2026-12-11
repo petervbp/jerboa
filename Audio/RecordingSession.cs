@@ -39,6 +39,8 @@ public sealed class RecordingSession : IDisposable
     private volatile bool _paused;
     private long _framesWritten;
     private long _silentFrames;
+    private long _micDeadFrames;
+    private long _systemDeadFrames;
     private string _partPath = "";
     private string _videoPartPath = "";
     private string _baseName = "";
@@ -59,6 +61,24 @@ public sealed class RecordingSession : IDisposable
     /// Paused time is not counted at all — a pause is not silence, it is intent.
     /// </summary>
     public TimeSpan SilenceDuration => TimeSpan.FromSeconds((double)Interlocked.Read(ref _silentFrames) / SampleRate);
+
+    /// <summary>
+    /// How long a channel has been not merely quiet but mathematically empty — every sample
+    /// exactly zero. This is a different claim from <see cref="SilenceDuration"/>: an open
+    /// microphone in a silent room still produces hiss, so a run of true zeros means no data
+    /// is arriving at all, which is a fault rather than a lull. On the system channel the
+    /// same reading is ordinary, because a machine playing nothing produces exactly zeros.
+    /// </summary>
+    public TimeSpan MicrophoneDeadFor => TimeSpan.FromSeconds((double)Interlocked.Read(ref _micDeadFrames) / SampleRate);
+
+    /// <inheritdoc cref="MicrophoneDeadFor"/>
+    public TimeSpan SystemDeadFor => TimeSpan.FromSeconds((double)Interlocked.Read(ref _systemDeadFrames) / SampleRate);
+
+    /// <summary>Whether a device was opened at all. A channel with no device writes zeros like a dead one.</summary>
+    public bool HasMicrophone => _microphone != null;
+
+    /// <inheritdoc cref="HasMicrophone"/>
+    public bool HasSystem => _system != null;
 
     public float MicrophonePeak => _paused ? 0f : _microphone?.Peak ?? 0f;
     public float SystemPeak => _paused ? 0f : _system?.Peak ?? 0f;
@@ -81,6 +101,8 @@ public sealed class RecordingSession : IDisposable
         _videoPartPath = Path.Combine(folder, _baseName + " Recording.part.mp4");
         _framesWritten = 0;
         _silentFrames = 0;
+        _micDeadFrames = 0;
+        _systemDeadFrames = 0;
         _paused = false;
 
         OpenSystem(renderDevice);
@@ -190,6 +212,8 @@ public sealed class RecordingSession : IDisposable
         if (State != SessionState.Paused) return;
         _paused = false;
         Interlocked.Exchange(ref _silentFrames, 0);
+        Interlocked.Exchange(ref _micDeadFrames, 0);
+        Interlocked.Exchange(ref _systemDeadFrames, 0);
         _video?.Resume();
         State = SessionState.Recording;
     }
@@ -357,11 +381,15 @@ public sealed class RecordingSession : IDisposable
             Fill(_system, _right, frames);
 
             bool heard = false;
+            bool micAlive = false;
+            bool systemAlive = false;
 
             for (int i = 0; i < frames; i++)
             {
                 short left = ToPcm16(_left[i]);
                 short right = ToPcm16(_right[i]);
+                if (_left[i] != 0f) micAlive = true;
+                if (_right[i] != 0f) systemAlive = true;
                 if (!heard && (Math.Abs(_left[i]) >= AudibleThreshold || Math.Abs(_right[i]) >= AudibleThreshold))
                     heard = true;
                 int o = i * 4;
@@ -382,6 +410,12 @@ public sealed class RecordingSession : IDisposable
 
             if (heard) Interlocked.Exchange(ref _silentFrames, 0);
             else Interlocked.Add(ref _silentFrames, frames);
+
+            if (micAlive) Interlocked.Exchange(ref _micDeadFrames, 0);
+            else Interlocked.Add(ref _micDeadFrames, frames);
+
+            if (systemAlive) Interlocked.Exchange(ref _systemDeadFrames, 0);
+            else Interlocked.Add(ref _systemDeadFrames, frames);
         }
     }
 

@@ -64,6 +64,21 @@ the meeting window. It is configurable, which you may want: browsers use that co
 **Pause** cuts the break out of the recording rather than filling it with silence. The
 file contains what was said, not how long you sat there.
 
+**Fifteen seconds of nothing at all and Jerboa shows you the devices.** Silence is one
+thing; a channel that carries no data is another, and it is almost always the wrong
+device. An open microphone in a quiet room still delivers faint room noise, so a
+microphone delivering mathematically nothing is not a quiet room — it is a microphone
+Jerboa is not getting. The same goes for the other side when sound is playing on a
+different device than the one being recorded, which is what happens when a headset is
+connected over USB and Bluetooth at once and the meeting picks the entry Jerboa is not
+listening to.
+
+In that case the device list opens by itself, with a live bar beside every entry showing
+where sound is moving right now — the one the meeting is using is the one whose bar moves.
+Pick those and **Use these devices**: the recording restarts on them, and if the first
+seconds contained nothing at all they are discarded, so you end up with one recording
+rather than two. **Leave it** changes nothing and does not ask again for that recording.
+
 **Five minutes of silence and Jerboa asks.** If nothing at all is heard — the meeting
 ended, nobody ever joined, the wrong playback device is selected — the window comes
 forward with a warning and counts out a minute. **Keep recording** settles it for good:

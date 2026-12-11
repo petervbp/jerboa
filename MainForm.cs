@@ -35,6 +35,14 @@ internal sealed class MainForm : Form
     private static readonly TimeSpan SilenceBeforeWarning = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan SilenceGrace = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// A channel that has delivered nothing but mathematical zeros for this long is not
+    /// quiet, it is not arriving. That is a different fault from a meeting gone silent and
+    /// deserves a far shorter fuse: it is almost always the wrong device, and every second
+    /// of waiting is a second of the meeting lost.
+    /// </summary>
+    private static readonly TimeSpan DeadBeforeWarning = TimeSpan.FromSeconds(15);
+
     private readonly Settings _settings = Settings.Load();
     private readonly RecordingSession _session = new();
     private readonly TrayIcons _trayIcons = new();
@@ -97,6 +105,36 @@ internal sealed class MainForm : Form
 
     /// <summary>Whether the countdown, not the settings, is what is holding the window on top.</summary>
     private bool _borrowedTopMost;
+
+    /// <summary>
+    /// Every endpoint of the machine with its live level, held open for as long as the window
+    /// is: enumerating them costs far too much to do at the rate the bars are drawn, and the
+    /// recording needs to know, tick by tick, whether sound is playing somewhere else.
+    /// </summary>
+    private readonly DeviceMeters _meters = new();
+
+    /// <summary>Set once a recording has been reported as taking in nothing; one warning per recording.</summary>
+    private bool _deadWarned;
+
+    /// <summary>True while the device picker is up, so nothing may end the recording underneath it.</summary>
+    private bool _pickerOpen;
+
+    /// <summary>The endpoints the running recording actually opened, with "default" already resolved.</summary>
+    private string? _activePlaybackId;
+
+    /// <summary>
+    /// When the recorded playback endpoint last carried sound, and when any other endpoint did.
+    /// The system channel cannot be judged by exact zeros the way the microphone can: a loopback
+    /// of an idle device often still carries a whisper of dither, and on a machine playing
+    /// nothing an empty channel is the ordinary state anyway. What makes it a finding is the
+    /// comparison — silence here while sound is playing there.
+    /// </summary>
+    private DateTime _lastSystemSound = DateTime.UtcNow;
+    private DateTime _lastOtherSound = DateTime.MinValue;
+    private string? _otherSoundName;
+
+    /// <summary>Below this a level counts as nothing playing, matching the device meters.</summary>
+    private const float AudibleLevel = 0.004f;
 
     private Font? _statusPlain;
     private Font? _statusStrong;
@@ -943,14 +981,16 @@ internal sealed class MainForm : Form
         if (_session.State != SessionState.Idle) return;
         Persist();
 
+        var render = Devices.Resolve(_settings.PlaybackDeviceId, DataFlow.Render);
+        var capture = Devices.Resolve(_settings.MicrophoneDeviceId, DataFlow.Capture);
+
+        // Noted before starting: "default" is a moving target, and the dead-channel watch has
+        // to compare against the endpoint this recording is really listening to.
+        _activePlaybackId = render?.ID;
+
         try
         {
-            _session.Start(
-                Devices.Resolve(_settings.PlaybackDeviceId, DataFlow.Render),
-                Devices.Resolve(_settings.MicrophoneDeviceId, DataFlow.Capture),
-                _folder.Text,
-                DateTime.Now,
-                _videoMode ? _videoSource : null);
+            _session.Start(render, capture, _folder.Text, DateTime.Now, _videoMode ? _videoSource : null);
         }
         catch (Exception ex)
         {
@@ -962,6 +1002,10 @@ internal sealed class MainForm : Form
         _notice.Visible = false;
         _noPictureWarned = false;
         _silenceWatchOff = false;
+        _deadWarned = false;
+        _lastSystemSound = DateTime.UtcNow;
+        _lastOtherSound = DateTime.MinValue;
+        _otherSoundName = null;
         if (_settingsOpen) ToggleSettings();
         RefreshState();
     }
@@ -1018,10 +1062,17 @@ internal sealed class MainForm : Form
             _time.Text = $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
             _tray.Text = Truncate($"Jerboa — {(_session.State == SessionState.Paused ? "paused" : "recording")} {_time.Text}");
 
-            int limit = _settings.AutoStopMinutes;
-            if (limit > 0 && elapsed.TotalMinutes >= limit) { StopRecording(true); return; }
+            // Nothing may end the recording while the picker is up: it is modal, and a window
+            // that vanishes from under a dialog is the kind of surprise this feature exists
+            // to prevent.
+            if (!_pickerOpen)
+            {
+                int limit = _settings.AutoStopMinutes;
+                if (limit > 0 && elapsed.TotalMinutes >= limit) { StopRecording(true); return; }
 
-            if (UpdateSilenceWatch()) return;
+                if (UpdateSilenceWatch()) return;
+                UpdateDeadWatch();
+            }
 
             // A minimised window produces no picture at all. Better to hear about it in the
             // first seconds than to find a black film after the meeting.
@@ -1083,6 +1134,149 @@ internal sealed class MainForm : Form
         int seconds = (int)Math.Ceiling(left.TotalSeconds);
         _silenceText.Text = $"Ending recording in {seconds / 60}:{seconds % 60:00}";
         return false;
+    }
+
+    /// <summary>
+    /// Watches for a channel that is not merely quiet but empty, and offers the device list
+    /// when it finds one. The two channels are judged by different rules on purpose:
+    ///
+    /// A microphone that delivers exact zeros is always a fault — an open microphone in a
+    /// silent room still produces hiss. The system channel is a loopback, and a machine that
+    /// is playing nothing produces exact zeros all day; on its own that says nothing. It only
+    /// becomes a finding when sound is playing somewhere else at the same time, which is
+    /// precisely the case of a meeting running on a different endpoint of the same headset.
+    /// </summary>
+    private void UpdateDeadWatch()
+    {
+        if (_deadWarned || _pickerOpen) return;
+        if (_session.State != SessionState.Recording) return;
+
+        // Kept up to date from the first second, so that at the fifteenth there is something
+        // to compare. Once a warning has been given this stops running altogether.
+        var now = DateTime.UtcNow;
+        if (_session.SystemPeak > AudibleLevel) _lastSystemSound = now;
+        var other = _meters.LoudestPlaybackOtherThan(_activePlaybackId, AudibleLevel);
+        if (other != null) { _lastOtherSound = now; _otherSoundName = other.Name; }
+
+        if (_session.Duration < DeadBeforeWarning) return;
+        bool micDead = !_session.HasMicrophone || _session.MicrophoneDeadFor >= DeadBeforeWarning;
+        bool systemElsewhere = !_session.HasSystem
+                               || (now - _lastSystemSound >= DeadBeforeWarning
+                                   && now - _lastOtherSound < DeadBeforeWarning);
+
+        if (!micDead && !systemElsewhere) return;
+
+        _deadWarned = true;
+        _pickerOpen = true;
+
+        // Out of the timer's own handler: the dialog is modal and would hold the tick open
+        // for as long as it is on screen.
+        BeginInvoke(() => ShowDevicePicker(micDead, systemElsewhere, _otherSoundName));
+    }
+
+    private void ShowDevicePicker(bool micDead, bool systemElsewhere, string? soundElsewhere)
+    {
+        string headline =
+            micDead && systemElsewhere ? "Nothing is being recorded"
+            : micDead ? "Your own side is not being recorded"
+            : "The other side is not being recorded";
+
+        // Each sentence names what was found, not what it might mean: the microphone is
+        // delivering nothing, or sound is playing somewhere this recording cannot hear.
+        string elsewhere = soundElsewhere != null
+            ? $"sound is playing on {soundElsewhere}"
+            : "the playback device could not be opened";
+
+        string explanation =
+            micDead && systemElsewhere
+                ? $"The microphone is delivering silence, and {elsewhere}."
+            : micDead
+                ? "The microphone is delivering digital silence — not even room noise."
+                : $"{char.ToUpper(elsewhere[0])}{elsewhere[1..]}, not on the device being recorded.";
+
+        // The same measures the silence countdown takes, for the same reason: a warning
+        // behind a full-screen meeting is no warning.
+        ShowWindow();
+        bool borrowed = false;
+        if (!TopMost) { TopMost = true; borrowed = true; }
+        Notify(headline, explanation + " Pick the device the meeting is using.");
+
+        try
+        {
+            using var picker = new DevicePicker(_meters,
+                _settings.PlaybackDeviceId, _settings.MicrophoneDeviceId, headline, explanation);
+
+            if (picker.ShowDialog(this) == DialogResult.OK)
+                SwitchDevices(picker.PlaybackId, picker.MicrophoneId);
+        }
+        finally
+        {
+            if (borrowed) TopMost = _settings.AlwaysOnTop;
+            _pickerOpen = false;
+        }
+    }
+
+    /// <summary>
+    /// Takes the chosen devices and makes them the ones being recorded. A running recording
+    /// is stopped and started again rather than re-plumbed mid-flight: the pump that writes
+    /// the file is the one thing in here that must not be touched while it is carrying a
+    /// meeting. What is lost is the few seconds it takes.
+    ///
+    /// A first part that contains nothing but zeros in both channels is thrown away, so the
+    /// repair leaves one recording behind and not two. Anything that was actually heard — or
+    /// any picture at all — is kept, whatever the sound looked like.
+    /// </summary>
+    private void SwitchDevices(string playbackId, string microphoneId)
+    {
+        // Confirming the same devices is not a repair. Restarting on them would lose the
+        // first seconds, find exactly the same nothing, and ask again — a loop that teaches
+        // the user only to dismiss the dialog.
+        static string Normalise(string? id) => string.IsNullOrEmpty(id) ? AudioDevice.DefaultId : id;
+        if (Normalise(playbackId) == Normalise(_settings.PlaybackDeviceId)
+            && Normalise(microphoneId) == Normalise(_settings.MicrophoneDeviceId)) return;
+
+        bool running = _session.State != SessionState.Idle;
+        bool discardable = false;
+
+        if (running)
+        {
+            var duration = _session.Duration;
+            var slack = TimeSpan.FromMilliseconds(250);   // the pump writes in blocks, not instants
+            discardable = !_session.HasVideo
+                          && duration > TimeSpan.Zero
+                          && _session.MicrophoneDeadFor >= duration - slack
+                          && _session.SystemDeadFor >= duration - slack;
+        }
+
+        Select(_playback, playbackId);
+        Select(_microphone, microphoneId);
+        Persist();
+
+        if (!running) return;
+
+        SessionResult result;
+        try { result = _session.Stop(); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Jerboa", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefreshState();
+            return;
+        }
+
+        if (discardable)
+        {
+            try { File.Delete(result.FilePath); }
+            catch { /* a file that will not go away is harmless; it is simply empty */ }
+        }
+
+        _systemMeter.Reset();
+        _micMeter.Reset();
+        StartRecording();
+
+        if (_session.State == SessionState.Idle) return;   // the restart failed and has said so
+        Notify("Recording restarted", discardable
+            ? "Now recording from the devices you picked. The empty first part was discarded."
+            : "Now recording from the devices you picked. The first part was kept.");
     }
 
     private void BeginSilenceCountdown()
@@ -1309,6 +1503,7 @@ internal sealed class MainForm : Form
         _tray.Visible = false;
         _tray.Dispose();
         _session.Dispose();
+        _meters.Dispose();
         _trayIcons.Dispose();
         base.OnFormClosing(e);
     }
